@@ -3,9 +3,10 @@
 DataJob Live — Collecteur backend sans CORS (100 % bibliothèque standard Python 3.11+).
 
 Ce script :
-1. Interroge en parallèle les ATS (Greenhouse US/EU, Lever US/EU, Ashby, SmartRecruiters)
-   et les APIs Remote / Europe (Remotive, Arbeitnow, The Muse, Himalayas, RemoteOK,
-   WorkingNomads, Jobicy, OpenTrain AI, We Work Remotely RSS, SwissDevJobs, GermanTechJobs).
+1. Interroge en parallèle les ATS (Greenhouse US/EU, Lever US/EU, Ashby, SmartRecruiters,
+   Recruitee, Workable) et les APIs Remote / Europe (Remotive, Arbeitnow, The Muse,
+   Himalayas, RemoteOK, WorkingNomads, Jobicy, OpenTrain AI, We Work Remotely RSS,
+   SwissDevJobs, GermanTechJobs, Hacker News « Who is hiring? »).
 2. Nettoie le HTML (y compris double-encodage Greenhouse) et filtre strictement
    les offres Data Engineering / Analytics / Platform dans docs/jobs.json.
 3. Mémorise l'historique des URLs vues dans docs/seen_urls.json (ordre chronologique FIFO)
@@ -19,6 +20,7 @@ import html
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -61,34 +63,108 @@ ALERT_ALLOW_RESTRICTED = env_bool("ALERT_ALLOW_RESTRICTED", False)
 MAX_ALERTS_PER_RUN = env_int("MAX_ALERTS_PER_RUN", 10)
 MAX_SR_DETAILS_PER_COMPANY = 15
 
-USER_AGENT = "DataJobRadar/1.2 (+https://github.com/datajob-radar)"
+USER_AGENT = "DataJobRadar/1.3 (+https://github.com/datajob-radar)"
 TIMEOUT = 14
-MAX_WORKERS = 10
+MAX_WORKERS = 14
 
-# Entreprises interrogées sur chaque plateforme ATS
+# Entreprises vérifiées et interrogées sur chaque plateforme ATS (122 boards)
 SOURCES: dict[str, list[str]] = {
     "greenhouse": [
+        # Data / Cloud / AI / Infra
         "databricks", "datadog", "stripe", "gitlab", "grafanalabs", "dbtlabs",
         "fivetran", "cloudflare", "elastic", "mongodb", "canonical", "contentful",
-        "adyen", "airbyte", "confluent", "anthropic", "dataiku", "aircall",
-        "getyourguide", "shifttechnology", "capco", "affirm", "celonis", "cabify",
-        "miraklfr", "remotecom", "intercom", "twilio", "sentry", "scaleai",
-        "coursera", "figma", "addepar1",
+        "adyen", "airbyte", "confluent", "anthropic", "starburst", "collibra",
+        "mixpanel", "intercom", "twilio", "sentry", "scaleai", "coursera", "figma",
+        # France / Suisse / Belgique / Europe / Fintech
+        "dataiku", "aircall", "algolia", "miraklfr", "shifttechnology", "capco",
+        "artefactjobs", "artefactlinkedin", "getyourguide", "celonis", "cabify",
+        "remotecom", "affirm", "addepar1", "flowtraders", "optiverus",
+        "alphafmcroles", "vinteden", "monzo", "deliveroo", "nix", "opswat",
+        "xebiacee",
     ],
     "lever": [
         "prima", "supercharge", "palantir", "plaid", "contentsquare", "unzer",
-        "jobandtalent",
+        "jobandtalent", "westernacher", "efficioconsulting", "xm",
     ],
     "ashby": [
-        "supabase", "posthog", "linear", "notion", "ramp", "qonto",
-        "pennylane", "backmarket", "joko", "people-data-labs", "constructor",
-        "elevenlabs", "kraken.com", "openai", "perplexity", "ashby",
-        "docplanner", "clickhouse", "redpanda-data", "paddle", "alan", "pigment",
+        # Data / AI / DevTools
+        "supabase", "posthog", "linear", "notion", "clickhouse", "redpanda-data",
+        "people-data-labs", "constructor", "elevenlabs", "openai", "perplexity",
+        "cohere", "baseten", "modal", "MotherDuck", "n8n", "astronomer",
+        "e-source", "zetta2", "ashby",
+        # France / Europe / Remote
+        "doctolib", "qonto", "pennylane", "backmarket", "joko", "alan", "pigment",
+        "amo", "dust", "poolside", "ramp", "kraken.com", "docplanner", "paddle",
+        "masabi", "Infinite Lambda", "liqid-lig", "darkroom",
     ],
     "smartrecruiters": [
-        "Devoteam", "Talan", "ADVENS", "BoschGroup", "Ubisoft2",
-        "Criteo", "PublicisGroupe", "Eurofins", "AccorCorpo", "Visa",
+        # ESN & Data (FR / LU / CH / BE / Databricks)
+        "Devoteam", "Talan", "Sia", "Scalian", "ALTEN", "EVERIENCE", "Meritis",
+        "ADVENS", "PublicisGroupe",
+        # Grands groupes & Tech
+        "Iliad-Free", "Criteo", "Eurofins", "BoschGroup", "Ubisoft2",
+        "AccorCorpo", "Visa", "NCS3",
     ],
+    "recruitee": [
+        "channable", "vertuoza", "qualifyzegmbh",
+    ],
+    "workable": [
+        "huggingface", "exotec", "intetics-2", "european-dynamics",
+        "and-digital", "niva-health-2",
+    ],
+}
+
+# Dictionnaire de noms propres pour les slugs moins lisibles
+COMPANY_NAMES: dict[str, str] = {
+    "gitlab": "GitLab",
+    "grafanalabs": "Grafana Labs",
+    "dbtlabs": "dbt Labs",
+    "mongodb": "MongoDB",
+    "getyourguide": "GetYourGuide",
+    "shifttechnology": "Shift Technology",
+    "miraklfr": "Mirakl",
+    "remotecom": "Remote.com",
+    "scaleai": "Scale AI",
+    "addepar1": "Addepar",
+    "artefactjobs": "Artefact",
+    "artefactlinkedin": "Artefact",
+    "flowtraders": "Flow Traders",
+    "optiverus": "Optiver",
+    "alphafmcroles": "Alpha FMC",
+    "vinteden": "Vinted",
+    "nix": "N-iX",
+    "opswat": "OPSWAT",
+    "xebiacee": "Xebia CEE",
+    "efficioconsulting": "Efficio",
+    "xm": "XM",
+    "posthog": "PostHog",
+    "backmarket": "Back Market",
+    "people-data-labs": "People Data Labs",
+    "elevenlabs": "ElevenLabs",
+    "kraken.com": "Kraken",
+    "openai": "OpenAI",
+    "clickhouse": "ClickHouse",
+    "redpanda-data": "Redpanda",
+    "MotherDuck": "MotherDuck",
+    "n8n": "n8n",
+    "liqid-lig": "LIQID",
+    "e-source": "E Source",
+    "zetta2": "ZettaSquared",
+    "Sia": "Sia",
+    "ALTEN": "ALTEN",
+    "EVERIENCE": "Everience",
+    "Iliad-Free": "Iliad / Free",
+    "BoschGroup": "Bosch",
+    "Ubisoft2": "Ubisoft",
+    "PublicisGroupe": "Publicis Groupe",
+    "AccorCorpo": "Accor",
+    "NCS3": "NCS",
+    "qualifyzegmbh": "Qualifyze",
+    "huggingface": "Hugging Face",
+    "intetics-2": "Intetics",
+    "european-dynamics": "European Dynamics",
+    "and-digital": "AND Digital",
+    "niva-health-2": "NIVA Health",
 }
 
 # Dictionnaire de noms propres pour les slugs moins lisibles
@@ -248,6 +324,7 @@ RESTRICTED_COUNTRY_RE = re.compile(
 )
 RESTRICTED_CLAUSE_RE = re.compile(
     r"(?:must\s+(?:currently\s+)?(?:reside|live|be\s+based|be\s+located)\s+in|"
+    r"need\s+to\s+(?:currently\s+)?(?:reside|live|be\s+based|be\s+located)\s+in|"
     r"based\s+in\s+(?:one\s+of\s+)?|remote\s+(?:only\s+)?(?:in|from)\s+)"
     r"([^.\n]{4,110})",
     re.I,
@@ -647,77 +724,123 @@ def fetch_smartrecruiters(slug: str) -> tuple[str, list[dict]]:
     label = f"smartrecruiters:{slug}"
     out: list[dict] = []
     details_fetched = 0
-    try:
-        data = http_get_json(
-            f"https://api.smartrecruiters.com/v1/companies/{urllib.parse.quote(slug)}/postings?q=data&limit=100"
-        )
-        for r in data.get("content", []):
-            loc_obj = r.get("location") or {}
-            loc = ", ".join(x for x in (loc_obj.get("city"), loc_obj.get("country")) if x)
-            is_remote = bool(loc_obj.get("remote"))
-            is_hybrid = bool(loc_obj.get("hybrid"))
-            title = str(r.get("name") or "")
-            desc = f"{title} {(r.get('department') or {}).get('label', '')} {(r.get('function') or {}).get('label', '')} {loc}"
-            salary = ""
+    seen_ids: set[str] = set()
+    raw_postings: list[dict] = []
 
-            # Charge le texte complet sur les postes Data Engineer (plafonné par entreprise)
-            if STRONG_DATA_TITLE_RE.search(title) and details_fetched < MAX_SR_DETAILS_PER_COMPANY:
-                details_fetched += 1
-                try:
-                    det = http_get_json(
-                        f"https://api.smartrecruiters.com/v1/companies/{urllib.parse.quote(slug)}/postings/{r.get('id')}"
-                    )
-                    sec = (det.get("jobAd") or {}).get("sections") or {}
-                    full_txt = "\n\n".join(
-                        (sec.get(k) or {}).get("text", "")
-                        for k in ("companyDescription", "jobDescription", "qualifications", "additionalInformation")
-                    )
-                    if full_txt.strip():
-                        desc = full_txt
-                    comp = det.get("compensation") or {}
-                    if comp.get("min") or comp.get("max"):
-                        salary = f"{comp.get('min', '')}-{comp.get('max', '')} {comp.get('currency', 'EUR')}".strip()
-                except Exception:
-                    pass
-
-            job = make_job(
-                "SmartRecruiters",
-                title,
-                (r.get("company") or {}).get("name") or format_company(slug),
-                f"https://jobs.smartrecruiters.com/{urllib.parse.quote(slug)}/{r.get('id')}",
-                location=f"Remote ({loc or 'Europe'})" if is_remote else loc,
-                date=r.get("releasedDate"),
-                description=desc,
-                salary=salary,
-                explicit_wm="remote" if is_remote else ("hybrid" if is_hybrid else ""),
+    # Combine les requêtes "data" et "databricks" pour éviter de manquer des postes ESN
+    for query, limit in (("data", 100), ("databricks", 50)):
+        try:
+            data = http_get_json(
+                f"https://api.smartrecruiters.com/v1/companies/{urllib.parse.quote(slug)}"
+                f"/postings?q={query}&limit={limit}"
             )
-            if job:
-                out.append(job)
-    except Exception as e:
-        print(f"[WARN] {label}: {e}")
+            for item in data.get("content", []):
+                pid = str(item.get("id") or "")
+                if pid and pid not in seen_ids:
+                    seen_ids.add(pid)
+                    raw_postings.append(item)
+        except Exception as e:
+            if query == "data":
+                print(f"[WARN] {label}: {e}")
+                return label, out
+
+    for r in raw_postings:
+        loc_obj = r.get("location") or {}
+        loc = ", ".join(x for x in (loc_obj.get("city"), loc_obj.get("country")) if x)
+        is_remote = bool(loc_obj.get("remote"))
+        is_hybrid = bool(loc_obj.get("hybrid"))
+        title = str(r.get("name") or "")
+        desc = f"{title} {(r.get('department') or {}).get('label', '')} {(r.get('function') or {}).get('label', '')} {loc}"
+        salary = ""
+
+        # Charge le texte complet sur les postes Data Engineer (plafonné par entreprise)
+        if STRONG_DATA_TITLE_RE.search(title) and details_fetched < MAX_SR_DETAILS_PER_COMPANY:
+            details_fetched += 1
+            try:
+                det = http_get_json(
+                    f"https://api.smartrecruiters.com/v1/companies/{urllib.parse.quote(slug)}/postings/{r.get('id')}"
+                )
+                sec = (det.get("jobAd") or {}).get("sections") or {}
+                full_txt = "\n\n".join(
+                    (sec.get(k) or {}).get("text", "")
+                    for k in ("companyDescription", "jobDescription", "qualifications", "additionalInformation")
+                )
+                if full_txt.strip():
+                    desc = full_txt
+                comp = det.get("compensation") or {}
+                if comp.get("min") or comp.get("max"):
+                    salary = f"{comp.get('min', '')}-{comp.get('max', '')} {comp.get('currency', 'EUR')}".strip()
+            except Exception:
+                pass
+
+        job = make_job(
+            "SmartRecruiters",
+            title,
+            (r.get("company") or {}).get("name") or format_company(slug),
+            f"https://jobs.smartrecruiters.com/{urllib.parse.quote(slug)}/{r.get('id')}",
+            location=f"Remote ({loc or 'Europe'})" if is_remote else loc,
+            date=r.get("releasedDate"),
+            description=desc,
+            salary=salary,
+            explicit_wm="remote" if is_remote else ("hybrid" if is_hybrid else ""),
+        )
+        if job:
+            out.append(job)
+
     return label, out
 
 
-def fetch_remotive() -> tuple[str, list[dict]]:
-    label = "api:remotive"
+def fetch_recruitee(slug: str) -> tuple[str, list[dict]]:
+    label = f"recruitee:{slug}"
     try:
-        data = http_get_json("https://remotive.com/api/remote-jobs?category=data")
-        jobs = [
-            j for j in (
-                make_job(
-                    "Remotive",
-                    r.get("title"),
-                    r.get("company_name"),
-                    r.get("url"),
-                    location=r.get("candidate_required_location", "Remote"),
-                    date=r.get("publication_date"),
-                    description=r.get("description", ""),
-                    salary=r.get("salary", ""),
-                    explicit_wm="remote",
-                )
-                for r in data.get("jobs", [])
-            ) if j
-        ]
+        data = http_get_json(f"https://{urllib.parse.quote(slug)}.recruitee.com/api/offers/")
+        jobs = []
+        for r in data.get("offers", []):
+            explicit_wm = "remote" if r.get("remote") else ("hybrid" if r.get("hybrid") else ("onsite" if r.get("on_site") else ""))
+            sal = ""
+            if r.get("min_salary") or r.get("max_salary"):
+                sal = f"{r.get('min_salary', '')}-{r.get('max_salary', '')} {r.get('salary_currency', 'EUR')}".strip()
+            job = make_job(
+                "Recruitee",
+                r.get("title"),
+                r.get("company_name") or format_company(slug),
+                r.get("careers_url"),
+                location=r.get("location") or ("Remote" if r.get("remote") else ""),
+                date=r.get("published_at") or r.get("created_at"),
+                description=f"{r.get('description', '')}\n{r.get('requirements', '')}",
+                salary=sal,
+                explicit_wm=explicit_wm,
+            )
+            if job:
+                jobs.append(job)
+        return label, jobs
+    except Exception as e:
+        print(f"[WARN] {label}: {e}")
+        return label, []
+
+
+def fetch_workable(slug: str) -> tuple[str, list[dict]]:
+    label = f"workable:{slug}"
+    try:
+        data = http_get_json(f"https://apply.workable.com/api/v1/widget/accounts/{urllib.parse.quote(slug)}")
+        company = data.get("name") or format_company(slug)
+        jobs = []
+        for r in data.get("jobs", []):
+            loc = ", ".join(x for x in (r.get("city"), r.get("country")) if x)
+            if r.get("telecommuting"):
+                loc = f"Remote ({loc})" if loc else "Remote"
+            job = make_job(
+                "Workable",
+                r.get("title"),
+                company,
+                r.get("url") or r.get("application_url"),
+                location=loc,
+                date=r.get("published_on"),
+                description=f"{r.get('title', '')} {r.get('department', '')} {r.get('employment_type', '')}",
+                explicit_wm="remote" if r.get("telecommuting") else "",
+            )
+            if job:
+                jobs.append(job)
         return label, jobs
     except Exception as e:
         print(f"[WARN] {label}: {e}")
@@ -727,10 +850,13 @@ def fetch_remotive() -> tuple[str, list[dict]]:
 def fetch_arbeitnow() -> tuple[str, list[dict]]:
     label = "api:arbeitnow"
     out: list[dict] = []
-    for page in (1, 2, 3):
+    for page in (1, 2, 3, 4, 5):
         try:
             data = http_get_json(f"https://www.arbeitnow.com/api/job-board-api?page={page}")
-            for r in data.get("data", []):
+            items = data.get("data", [])
+            if not items:
+                break
+            for r in items:
                 job = make_job(
                     "Arbeitnow",
                     r.get("title"),
@@ -751,38 +877,54 @@ def fetch_arbeitnow() -> tuple[str, list[dict]]:
 
 def fetch_themuse() -> tuple[str, list[dict]]:
     label = "api:themuse"
-    urls = (
-        "https://www.themuse.com/api/public/jobs?category=Data%20Science&location=Flexible%20%2F%20Remote&page=1",
-        "https://www.themuse.com/api/public/jobs?category=Data%20and%20Analytics&location=Flexible%20%2F%20Remote&page=1",
-        "https://www.themuse.com/api/public/jobs?category=Data%20and%20Analytics&location=Paris%2C%20France&page=1",
+    locations = (
+        "Flexible%20%2F%20Remote",
+        "Paris%2C%20France",
+        "Zurich%2C%20Switzerland",
+        "Luxembourg",
+        "Brussels%2C%20Belgium",
+        "Amsterdam%2C%20Netherlands",
+        "Berlin%2C%20Germany",
+        "London%2C%20United%20Kingdom",
     )
+    categories = ("Data%20Science", "Data%20and%20Analytics")
     out: list[dict] = []
-    for url in urls:
-        try:
-            data = http_get_json(url)
-            for r in data.get("results", []):
-                loc = ", ".join(str(l.get("name", "")) for l in (r.get("locations") or []) if isinstance(l, dict))
-                job = make_job(
-                    "The Muse",
-                    r.get("name"),
-                    (r.get("company") or {}).get("name") or "Entreprise",
-                    (r.get("refs") or {}).get("landing_page"),
-                    location=loc or "Remote",
-                    date=r.get("publication_date"),
-                    description=r.get("contents", ""),
-                    explicit_wm="remote" if re.search(r"remote|flexible", loc, re.I) else "",
-                )
-                if job:
-                    out.append(job)
-        except Exception as e:
-            print(f"[WARN] {label}: {e}")
+    for cat in categories:
+        for loc_q in locations:
+            url = f"https://www.themuse.com/api/public/jobs?category={cat}&location={loc_q}&page=1"
+            try:
+                data = http_get_json(url)
+                for r in data.get("results", []):
+                    loc = ", ".join(str(l.get("name", "")) for l in (r.get("locations") or []) if isinstance(l, dict))
+                    job = make_job(
+                        "The Muse",
+                        r.get("name"),
+                        (r.get("company") or {}).get("name") or "Entreprise",
+                        (r.get("refs") or {}).get("landing_page"),
+                        location=loc or "Remote",
+                        date=r.get("publication_date"),
+                        description=r.get("contents", ""),
+                        explicit_wm="remote" if re.search(r"remote|flexible", loc, re.I) else "",
+                    )
+                    if job:
+                        out.append(job)
+                time.sleep(0.15)
+            except Exception as e:
+                print(f"[WARN] {label} ({cat}/{loc_q}): {e}")
     return label, out
 
 
 def fetch_himalayas() -> tuple[str, list[dict]]:
     label = "api:himalayas"
     out: list[dict] = []
-    for query in ("data%20engineer", "databricks"):
+    queries = (
+        "data%20engineer",
+        "databricks",
+        "pyspark",
+        "analytics%20engineer",
+        "data%20platform",
+    )
+    for query in queries:
         try:
             data = http_get_json(f"https://himalayas.app/jobs/api/search?q={query}&sort=recent")
             for r in data.get("jobs", []):
@@ -806,6 +948,7 @@ def fetch_himalayas() -> tuple[str, list[dict]]:
                 )
                 if job:
                     out.append(job)
+            time.sleep(0.2)
         except Exception as e:
             print(f"[WARN] {label} ({query}): {e}")
     return label, out
@@ -816,7 +959,7 @@ def fetch_remoteok() -> tuple[str, list[dict]]:
     out: list[dict] = []
     try:
         data = http_get_json("https://remoteok.com/api")
-        items = data[1:180] if isinstance(data, list) else []
+        items = data[1:250] if isinstance(data, list) else []
         for r in items:
             if not isinstance(r, dict):
                 continue
@@ -851,7 +994,7 @@ def fetch_workingnomads() -> tuple[str, list[dict]]:
     label = "api:workingnomads"
     try:
         data = http_get_json("https://www.workingnomads.com/api/exposed_jobs/")
-        items = data[:180] if isinstance(data, list) else []
+        items = data[:250] if isinstance(data, list) else []
         jobs = [
             j for j in (
                 make_job(
@@ -912,11 +1055,12 @@ def fetch_wwr_rss() -> tuple[str, list[dict]]:
     for rss_url in (
         "https://weworkremotely.com/categories/remote-back-end-programming-jobs.rss",
         "https://weworkremotely.com/categories/remote-full-stack-programming-jobs.rss",
+        "https://weworkremotely.com/categories/remote-devops-sysadmin-jobs.rss",
     ):
         try:
             xml_txt = http_get_text(rss_url)
             root = ET.fromstring(xml_txt)
-            for item in root.findall("./channel/item")[:60]:
+            for item in root.findall("./channel/item")[:75]:
                 full_title = (item.findtext("title") or "").strip()
                 parts = full_title.split(":", 1)
                 company = parts[0].strip() if len(parts) > 1 else "Remote Company"
@@ -940,11 +1084,19 @@ def fetch_wwr_rss() -> tuple[str, list[dict]]:
 
 def fetch_jobicy() -> tuple[str, list[dict]]:
     label = "api:jobicy"
-    try:
-        data = http_get_json("https://jobicy.com/api/v2/remote-jobs?count=50&tag=data")
-        jobs = [
-            j for j in (
-                make_job(
+    urls = (
+        "https://jobicy.com/api/v2/remote-jobs?count=50&tag=data",
+        "https://jobicy.com/api/v2/remote-jobs?count=50&tag=python",
+        "https://jobicy.com/api/v2/remote-jobs?count=50&geo=europe&tag=data",
+        "https://jobicy.com/api/v2/remote-jobs?count=50&geo=france",
+        "https://jobicy.com/api/v2/remote-jobs?count=50&geo=switzerland",
+    )
+    out: list[dict] = []
+    for url in urls:
+        try:
+            data = http_get_json(url)
+            for r in data.get("jobs", []):
+                job = make_job(
                     "Jobicy",
                     r.get("jobTitle"),
                     r.get("companyName"),
@@ -959,13 +1111,16 @@ def fetch_jobicy() -> tuple[str, list[dict]]:
                     ),
                     explicit_wm="remote",
                 )
-                for r in data.get("jobs", [])
-            ) if j
-        ]
-        return label, jobs
-    except Exception as e:
-        print(f"[WARN] {label}: {e}")
-        return label, []
+                if job:
+                    out.append(job)
+            time.sleep(0.3)
+        except urllib.error.HTTPError as e:
+            print(f"[WARN] {label} HTTP {e.code} ({url})")
+            if e.code == 429:
+                break
+        except Exception as e:
+            print(f"[WARN] {label}: {e}")
+    return label, out
 
 
 def fetch_opentrain() -> tuple[str, list[dict]]:
@@ -995,6 +1150,62 @@ def fetch_opentrain() -> tuple[str, list[dict]]:
                 description=f"{r.get('summary', '')} {r.get('descriptionText', '')} {' '.join(skills)}",
                 salary=sal,
                 explicit_wm="remote",
+            )
+            if job:
+                out.append(job)
+    except Exception as e:
+        print(f"[WARN] {label}: {e}")
+    return label, out
+
+
+def fetch_hackernews_hiring() -> tuple[str, list[dict]]:
+    """Parse le dernier thread mensuel 'Ask HN: Who is hiring?' via l'API publique Algolia."""
+    label = "api:hackernews"
+    out: list[dict] = []
+    try:
+        search = http_get_json(
+            "https://hn.algolia.com/api/v1/search_by_date?tags=story&query=Ask%20HN%20Who%20is%20hiring"
+        )
+        story = next(
+            (h for h in search.get("hits", []) if "who is hiring" in str(h.get("title", "")).lower()),
+            None,
+        )
+        if not story or not story.get("objectID"):
+            return label, out
+
+        item = http_get_json(f"https://hn.algolia.com/api/v1/items/{story['objectID']}")
+        for child in (item.get("children") or []):
+            raw_html = child.get("text") or ""
+            if not raw_html:
+                continue
+            plain = strip_html(raw_html)
+            first_line = plain.splitlines()[0].strip() if plain else ""
+            if not first_line:
+                continue
+
+            parts = [p.strip() for p in first_line.split("|")]
+            company = parts[0][:80] if parts else "Startup HN"
+            role = parts[1][:120] if len(parts) > 1 else first_line[:120]
+            location = parts[2][:100] if len(parts) > 2 else ""
+
+            # Ne garde que les annonces contenant un vrai signal Data Engineering / Stack
+            if not (
+                STRONG_DATA_TITLE_RE.search(first_line)
+                or (GENERAL_DATA_TITLE_RE.search(first_line) and DATA_STACK_DESC_RE.search(plain))
+            ):
+                continue
+
+            url_match = re.search(r"https?://[^\s<>)\"']+", raw_html)
+            job_url = url_match.group(0).rstrip(".,;:") if url_match else f"https://news.ycombinator.com/item?id={child.get('id')}"
+            job = make_job(
+                "HN Who is Hiring",
+                role,
+                company,
+                job_url,
+                location=location or ("Remote" if re.search(r"\bremote\b", first_line, re.I) else ""),
+                date=child.get("created_at"),
+                description=plain,
+                explicit_wm="remote" if re.search(r"\bremote\b", first_line, re.I) else "",
             )
             if job:
                 out.append(job)
@@ -1125,6 +1336,10 @@ def main() -> None:
         tasks.append(lambda s=slug: fetch_ashby(s))
     for slug in SOURCES["smartrecruiters"]:
         tasks.append(lambda s=slug: fetch_smartrecruiters(s))
+    for slug in SOURCES["recruitee"]:
+        tasks.append(lambda s=slug: fetch_recruitee(s))
+    for slug in SOURCES["workable"]:
+        tasks.append(lambda s=slug: fetch_workable(s))
 
     tasks.extend([
         fetch_remotive,
@@ -1136,6 +1351,7 @@ def main() -> None:
         fetch_jobicy,
         fetch_opentrain,
         fetch_wwr_rss,
+        fetch_hackernews_hiring,
         lambda: fetch_techjobs_light(
             "https://swissdevjobs.ch/api/jobsLight",
             "https://swissdevjobs.ch",
