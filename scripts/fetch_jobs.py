@@ -6,7 +6,8 @@ Ce script :
 1. Interroge en parallèle les ATS (Greenhouse US/EU, Lever US/EU, Ashby, SmartRecruiters)
    et les APIs Remote / Europe (Remotive, Arbeitnow, The Muse, Himalayas, RemoteOK,
    WorkingNomads, Jobicy, OpenTrain AI, We Work Remotely RSS, SwissDevJobs, GermanTechJobs).
-2. Filtre et normalise les offres Data Engineering dans docs/jobs.json (compatible dataradar.html v9).
+2. Nettoie le HTML (y compris double-encodage Greenhouse) et filtre strictement
+   les offres Data Engineering / Analytics / Platform dans docs/jobs.json.
 3. Mémorise l'historique des URLs vues dans docs/seen_urls.json (ordre chronologique FIFO)
    pour n'envoyer des alertes Telegram / Discord que sur les vraies nouveautés.
 """
@@ -60,7 +61,7 @@ ALERT_ALLOW_RESTRICTED = env_bool("ALERT_ALLOW_RESTRICTED", False)
 MAX_ALERTS_PER_RUN = env_int("MAX_ALERTS_PER_RUN", 10)
 MAX_SR_DETAILS_PER_COMPANY = 15
 
-USER_AGENT = "DataJobRadar/1.1 (+https://github.com/datajob-radar)"
+USER_AGENT = "DataJobRadar/1.2 (+https://github.com/datajob-radar)"
 TIMEOUT = 14
 MAX_WORKERS = 10
 
@@ -92,6 +93,7 @@ SOURCES: dict[str, list[str]] = {
 
 # Dictionnaire de noms propres pour les slugs moins lisibles
 COMPANY_NAMES: dict[str, str] = {
+    "gitlab": "GitLab",
     "grafanalabs": "Grafana Labs",
     "dbtlabs": "dbt Labs",
     "mongodb": "MongoDB",
@@ -121,19 +123,46 @@ BLACKLIST_DOMAINS = ("jobleads", "jobgether", "jooble", "talent.com", "trabajo")
 # =============================================================================
 # 2. EXPRESSIONS RÉGULIÈRES MÉTIER (PERTINENCE, STACK, MODE, ÉLIGIBILITÉ)
 # =============================================================================
-DATA_TITLE_RE = re.compile(
-    r"\b(data\s+engineer|analytics\s+engineer|data\s+platform(\s+lead|\s+engineer)?|"
-    r"big\s+data(\s+engineer)?|staff\s+data|lead\s+data|principal\s+data|"
-    r"data\s+architect|architecte\s+data|ing[eé]nieur\s+(?:big\s+)?data|"
-    r"ing[eé]nieur\s+donn[eé]es|databricks\s+engineer|spark\s+engineer|"
-    r"etl\s+engineer|pipeline\s+engineer|dataops|platform\s+engineer)\b",
+STRONG_DATA_TITLE_RE = re.compile(
+    r"\b(data\s+engineer(?:ing)?|analytics\s+engineer(?:ing)?|"
+    r"data\s+platform(?:\s+lead|\s+engineer|\s+architect|\s+manager)?|"
+    r"big\s+data(?:\s+engineer|\s+architect|\s+developer)?|"
+    r"data\s+architect|architecte\s+data|"
+    r"ing[eé]nieur\s+(?:big\s+)?data|ing[eé]nieur\s+(?:en\s+)?donn[eé]es|"
+    r"databricks\s+(?:engineer|architect|consultant|developer|lead|specialist)|"
+    r"spark\s+(?:engineer|architect|developer)|"
+    r"etl\s+(?:engineer|developer|architect)|elt\s+(?:engineer|developer)|"
+    r"data\s+pipeline\s+engineer|dataops|data\s+ops|"
+    r"head\s+of\s+data|vp\s+(?:of\s+)?data|data\s+lead)\b",
     re.I,
 )
-GENERAL_DATA_RE = re.compile(
-    r"\b(data|analytics|spark|databricks|etl|elt|lakehouse|bi\s+engineer|"
-    r"ml\s+engineer|ai\s+engineer|dataops|mlops)\b",
+
+# Exclut les rôles hors cible même si la boîte est Databricks / GitLab
+EXCLUDE_TITLE_RE = re.compile(
+    r"\b(support\s+engineer(?:ing)?|customer\s+support|technical\s+support|"
+    r"customer\s+success|account\s+executive|account\s+manager|"
+    r"sales\s+(?:engineer|rep|representative|manager|director|development|ops|operations)|"
+    r"pre[- ]?sales|business\s+development|sdr|bdr|"
+    r"marketing|recruiter|recruiting|talent\s+acquisition|people\s+partner|"
+    r"human\s+resources|\bhr\b|legal|counsel|attorney|paralegal|"
+    r"privacy|data\s+protection|data\s+entry|data\s+label(?:er|ing)|data\s+annotat\w*|"
+    r"data\s+cent(?:er|re)|office\s+manager|executive\s+assistant|"
+    r"finance\s+manager|accountant|accounting|payroll|procurement|fp&a|"
+    r"communications|copywriter|product\s+designer|ux\s+designer|ui\s+designer|"
+    r"graphic\s+designer|brand\s+manager|events?\s+manager|workplace|facilities)\b",
     re.I,
 )
+
+GENERAL_DATA_TITLE_RE = re.compile(
+    r"\b(data\s+(?:analyst|scientist|science|governance|quality|model(?:er|ing|ling)|"
+    r"manager|specialist|warehouse|lake|mesh)|"
+    r"analytics\s+(?:lead|manager|specialist|architect|developer)|"
+    r"business\s+intelligence|\bbi\s+(?:developer|engineer|analyst|lead|architect)|"
+    r"ml\s+engineer|machine\s+learning\s+engineer|mlops|ai\s+engineer|"
+    r"database\s+engineer|database\s+reliability)\b",
+    re.I,
+)
+
 SPARK_TECH_RE = re.compile(
     r"\b(apache\s+spark|pyspark|spark\s+(?:sql|streaming|structured|core|ml|mllib|"
     r"session|dataframe|submit|jobs?|pipelines?|clusters?|workloads?|engine|"
@@ -141,12 +170,39 @@ SPARK_TECH_RE = re.compile(
     r"dataproc|synapse\s+spark)\b",
     re.I,
 )
+
+# Ne compte "Databricks" comme stack technique que s'il est employé en tant qu'outil
+# (évite d'importer tous les postes de la société Databricks à cause du boilerplate)
+DATABRICKS_TECH_RE = re.compile(
+    r"\b(?:databricks\s+(?:sql|lakehouse|workflows?|clusters?|notebooks?|platform|"
+    r"certified|unity|delta|dlt|asset\s+bundles?|connect|ml|photon|runtime|"
+    r"jobs?|spark|workspace|cli|api|sdk)|"
+    r"(?:using|with|on|in|into|via|experience\s+with|experience\s+in|hands[- ]?on|"
+    r"expertise\s+in|knowledge\s+of|proficiency\s+in|built\s+on|build\s+on|"
+    r"migrat\w*\s+to)\s+databricks)\b",
+    re.I,
+)
+
+# Stack Data Engineering sans faux positifs ("hiring pipeline", "sales pipeline", "CI/CD pipeline")
+DATA_STACK_DESC_RE = re.compile(
+    r"\b(pyspark|apache\s+spark|spark\s+(?:sql|streaming|structured|core|ml|mllib|"
+    r"session|dataframe|submit|jobs?|pipelines?|clusters?|workloads?|engine|"
+    r"optimization|scala|python)|delta\s+lake|delta\s+live\s+tables|unity\s+catalog|"
+    r"medallion\s+architecture|data\s+lakehouse|lakehouse|data\s+warehouse|"
+    r"data\s+pipelines?|etl\s+pipelines?|elt\s+pipelines?|streaming\s+pipelines?|"
+    r"ingestion\s+pipelines?|analytics\s+pipelines?|batch\s+pipelines?|"
+    r"airflow|dagster|prefect|dbt|fivetran|airbyte|"
+    r"apache\s+kafka|apache\s+flink|debezium|apache\s+iceberg|snowflake|bigquery|redshift)\b",
+    re.I,
+)
+
 FABRIC_TECH_RE = re.compile(
     r"\b(microsoft\s+fabric|ms\s+fabric|onelake|fabric\s+(?:lakehouse|warehouse|"
     r"data\s+factory|data\s+engineering|pipelines?|capacit\w*|workspace|notebooks?|"
     r"solutions?|platform|sql)|(?:into|use\s+of)\s+fabric)\b",
     re.I,
 )
+
 NON_REMOTE_RE = re.compile(
     r"\b(non[- ]?remote|not\s+(?:a\s+)?remote(?:\s+role|\s+position)?|"
     r"no\s+remote|pas\s+de\s+t[eé]l[eé]travail)\b",
@@ -232,14 +288,31 @@ def http_get_json(url: str):
 
 
 def strip_html(raw: str) -> str:
-    """Supprime les balises HTML tout en conservant les retours à la ligne utiles."""
+    """
+    Décode itérativement les entités HTML (corrige le double-encodage Greenhouse
+    de type &lt;div&gt; et &amp;nbsp;), puis supprime proprement les balises HTML.
+    """
     if not raw:
         return ""
-    s = re.sub(r"<br\s*/?>|</p>|</li>", "\n", str(raw), flags=re.I)
+    s = str(raw)
+    # 1. Décodage des entités AVANT suppression des balises (jusqu'à stabilité)
+    for _ in range(3):
+        unescaped = html.unescape(s)
+        if unescaped == s:
+            break
+        s = unescaped
+    # 2. Retire commentaires et blocs script/style complets
+    s = re.sub(r"<!--.*?-->", " ", s, flags=re.S)
+    s = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", s, flags=re.I | re.S)
+    # 3. Convertit la structure de bloc en retours à la ligne lisibles
+    s = re.sub(r"<br\s*/?>|</(?:p|div|li|h[1-6]|tr)>", "\n", s, flags=re.I)
     s = re.sub(r"<li[^>]*>", "- ", s, flags=re.I)
-    s = re.sub(r"<[^>]+>", " ", s)
-    s = html.unescape(s)
-    s = re.sub(r"[ \t]+", " ", s)
+    # 4. Supprime les balises HTML sans abîmer des comparaisons mathématiques ("x < 5")
+    s = re.sub(r"</?[a-zA-Z!][a-zA-Z0-9:-]*(?:\s[^<>]*)?/?>", " ", s)
+    # 5. Nettoie les espaces insécables et normalise la mise en forme
+    s = s.replace("\xa0", " ").replace("&nbsp;", " ")
+    s = re.sub(r"[ \t\r]+", " ", s)
+    s = re.sub(r" *\n *", "\n", s)
     return re.sub(r"\n{3,}", "\n\n", s).strip()
 
 
@@ -301,6 +374,15 @@ def parse_iso_date(val) -> str | None:
             return None
 
 
+def has_databricks_tech(title: str, desc: str, company: str) -> bool:
+    """Détecte l'usage technique de Databricks sans être trompé par la société Databricks."""
+    if re.search(r"\bdatabricks\b", title, re.I):
+        return not EXCLUDE_TITLE_RE.search(title)
+    if company.strip().lower() == "databricks":
+        return bool(re.search(r"\bdatabricks\s+(?:sql|workflows?|clusters?|dlt|delta|unity|asset\s+bundles?|connect|photon|runtime)\b", desc, re.I))
+    return bool(DATABRICKS_TECH_RE.search(desc))
+
+
 def detect_work_mode(explicit: str, location: str, title: str, desc: str) -> str:
     """Classe le mode de travail : full_remote, negotiable, hybrid, onsite ou unknown."""
     exp = (explicit or "").lower().strip()
@@ -347,13 +429,14 @@ def quick_score(job: dict) -> tuple[int, bool, bool]:
     """
     title = job.get("title", "")
     desc = job.get("description", "")
+    company = job.get("company", "")
     location = job.get("location", "")
     full = f"{title} {desc}"
     loc_title = f"{location} {title}"
 
     # 1. Stack cœur (max 55 pts)
     core = 0
-    if re.search(r"\bdatabricks\b", full, re.I):
+    if has_databricks_tech(title, desc, company):
         core += 22
     if re.search(r"\bpyspark\b", full, re.I):
         core += 18
@@ -385,9 +468,9 @@ def quick_score(job: dict) -> tuple[int, bool, bool]:
     score += min(15, eco)
 
     # 3. Poste et séniorité (max 18 pts)
-    if DATA_TITLE_RE.search(title):
+    if STRONG_DATA_TITLE_RE.search(title):
         score += 15
-    elif GENERAL_DATA_RE.search(title):
+    elif GENERAL_DATA_TITLE_RE.search(title):
         score += 8
     is_junior = bool(re.search(r"\b(junior|intern|internship|stage|stagiaire|alternant|apprentice)\b", title, re.I))
     if is_junior:
@@ -429,32 +512,34 @@ def make_job(
     salary: object = "",
     explicit_wm: str = "",
 ) -> dict | None:
-    """Filtre la pertinence Data et construit l'objet JSON lu par dataradar.html v9."""
+    """Filtre la pertinence Data Engineering et construit l'objet JSON lu par dataradar.html v9."""
     if not is_valid_url(url):
         return None
     clean_title = str(title or "").strip()
     if not clean_title:
         return None
+    clean_company = str(company or "Entreprise").strip()
     clean_desc = strip_html(str(description or ""))
-    full = f"{clean_title} {clean_desc}"
 
-    is_relevant = (
-        bool(DATA_TITLE_RE.search(clean_title))
-        or bool(GENERAL_DATA_RE.search(clean_title))
-        or bool(SPARK_TECH_RE.search(full))
-        or bool(re.search(r"\b(databricks|pyspark)\b", full, re.I))
-        or (
-            bool(re.search(r"\bpython\b", full, re.I))
-            and bool(re.search(r"\b(pipeline|etl|elt|lakehouse|warehouse|airflow|dbt|kafka)\b", full, re.I))
+    # 1. Match fort sur l'intitulé (hors Data Protection / Data Center / Data Entry)
+    is_strong_title = bool(STRONG_DATA_TITLE_RE.search(clean_title))
+    if not is_strong_title:
+        # 2. Rejette les titres clairement hors cible (Support, Sales, RH, Legal, Privacy...)
+        if EXCLUDE_TITLE_RE.search(clean_title):
+            return None
+
+        # 3. Match sur un intitulé Data / BI / ML général OU une vraie stack Data en description
+        is_general_title = bool(GENERAL_DATA_TITLE_RE.search(clean_title))
+        has_real_stack = bool(DATA_STACK_DESC_RE.search(clean_desc)) or has_databricks_tech(
+            clean_title, clean_desc, clean_company
         )
-    )
-    if not is_relevant:
-        return None
+        if not (is_general_title or has_real_stack):
+            return None
 
     return {
         "sourceLabel": source_label,
         "title": clean_title,
-        "company": str(company or "Entreprise").strip(),
+        "company": clean_company,
         "url": str(url).strip(),
         "location": str(location or "Remote").strip(),
         "date": parse_iso_date(date),
@@ -576,7 +661,7 @@ def fetch_smartrecruiters(slug: str) -> tuple[str, list[dict]]:
             salary = ""
 
             # Charge le texte complet sur les postes Data Engineer (plafonné par entreprise)
-            if DATA_TITLE_RE.search(title) and details_fetched < MAX_SR_DETAILS_PER_COMPANY:
+            if STRONG_DATA_TITLE_RE.search(title) and details_fetched < MAX_SR_DETAILS_PER_COMPANY:
                 details_fetched += 1
                 try:
                     det = http_get_json(
@@ -1105,9 +1190,11 @@ def main() -> None:
     updated_seen_list = notify_new_matches(deduped, prev_seen_list, first_run)
     SEEN_FILE.write_text(json.dumps(updated_seen_list), encoding="utf-8")
 
-    print(f"OK — {len(deduped)} offres écrites dans {JOBS_FILE} ({active_sources}/{len(tasks)} sources actives, first_run={first_run})")
+    print(
+        f"OK — {len(deduped)} offres propres écrites dans {JOBS_FILE} "
+        f"({active_sources}/{len(tasks)} sources actives, {len(raw_jobs)} avant dédup, first_run={first_run})"
+    )
 
 
 if __name__ == "__main__":
     main()
-    
