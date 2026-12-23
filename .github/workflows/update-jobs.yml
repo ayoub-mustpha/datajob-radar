@@ -1,0 +1,41 @@
+name: Update DataJob Live Feed
+
+on:
+  schedule:
+    # Exécution automatique toutes les 3 heures (heures UTC)
+    - cron: "0 */3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run collector
+        env:
+          MIN_ALERT_SCORE: "65"
+          ALERT_REQUIRE_REMOTE: "true"
+          ALERT_ALLOW_RESTRICTED: "false"
+          MAX_ALERTS_PER_RUN: "10"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: python scripts/fetch_jobs.py
+
+      - name: Commit updated jobs.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/jobs.json docs/seen_urls.json
+          git diff --cached --quiet || (git commit -m "chore: update jobs feed" && git push)
