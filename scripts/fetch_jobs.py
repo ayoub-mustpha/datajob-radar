@@ -167,32 +167,6 @@ COMPANY_NAMES: dict[str, str] = {
     "niva-health-2": "NIVA Health",
 }
 
-# Dictionnaire de noms propres pour les slugs moins lisibles
-COMPANY_NAMES: dict[str, str] = {
-    "gitlab": "GitLab",
-    "grafanalabs": "Grafana Labs",
-    "dbtlabs": "dbt Labs",
-    "mongodb": "MongoDB",
-    "getyourguide": "GetYourGuide",
-    "shifttechnology": "Shift Technology",
-    "miraklfr": "Mirakl",
-    "remotecom": "Remote.com",
-    "scaleai": "Scale AI",
-    "addepar1": "Addepar",
-    "posthog": "PostHog",
-    "backmarket": "Back Market",
-    "people-data-labs": "People Data Labs",
-    "elevenlabs": "ElevenLabs",
-    "kraken.com": "Kraken",
-    "openai": "OpenAI",
-    "clickhouse": "ClickHouse",
-    "redpanda-data": "Redpanda",
-    "BoschGroup": "Bosch",
-    "Ubisoft2": "Ubisoft",
-    "PublicisGroupe": "Publicis Groupe",
-    "AccorCorpo": "Accor",
-}
-
 KEEP_PARAMS = {"gh_jid", "id", "jobid", "job_id", "posting_id", "jid", "reqid"}
 BLACKLIST_DOMAINS = ("jobleads", "jobgether", "jooble", "talent.com", "trabajo")
 
@@ -841,6 +815,34 @@ def fetch_workable(slug: str) -> tuple[str, list[dict]]:
             )
             if job:
                 jobs.append(job)
+        return label, jobs
+    except Exception as e:
+        print(f"[WARN] {label}: {e}")
+        return label, []
+
+
+def fetch_remotive() -> tuple[str, list[dict]]:
+    """Récupère les offres Data en full remote depuis l'API publique Remotive."""
+    label = "api:remotive"
+    try:
+        data = http_get_json("https://remotive.com/api/remote-jobs?category=data")
+        raw_jobs = data.get("jobs", []) if isinstance(data, dict) else []
+        jobs = [
+            j for j in (
+                make_job(
+                    "Remotive",
+                    r.get("title"),
+                    r.get("company_name"),
+                    r.get("url"),
+                    location=r.get("candidate_required_location") or "Remote",
+                    date=r.get("publication_date"),
+                    description=r.get("description", ""),
+                    salary=r.get("salary", ""),
+                    explicit_wm="remote",
+                )
+                for r in raw_jobs if isinstance(r, dict)
+            ) if j
+        ]
         return label, jobs
     except Exception as e:
         print(f"[WARN] {label}: {e}")
