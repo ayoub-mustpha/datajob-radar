@@ -1,41 +1,91 @@
+# =============================================================================
+# DataJob Live — Workflow automatique GitHub Actions
+# Fichier : .github/workflows/update-jobs.yml
+#
+# Rôle :
+# 1. Exécute scripts/fetch_jobs.py toutes les 3 heures (ou manuellement).
+# 2. Met à jour docs/jobs.json (exposé via GitHub Pages) et docs/seen_urls.json.
+# 3. Envoie des alertes Telegram / Discord uniquement pour les nouvelles offres
+#    récentes correspondant à vos critères (Full Remote ou Hybride Europe).
+# =============================================================================
+
 name: Update DataJob Live Feed
 
 on:
   schedule:
-    # Exécution automatique toutes les 3 heures (heures UTC)
+    # Exécution automatique toutes les 3 heures (UTC : 0h, 3h, 6h, 9h, 12h, 15h, 18h, 21h)
     - cron: "0 */3 * * *"
+  # Autorise le lancement manuel depuis l'onglet Actions -> Run workflow
   workflow_dispatch:
 
+# Empêche deux exécutions simultanées de se marcher dessus lors du git push
+concurrency:
+  group: update-datajob-live-feed
+  cancel-in-progress: false
+
+# Droits requis pour que github-actions[bot] puisse sauvegarder docs/jobs.json
 permissions:
   contents: write
 
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # Marge confortable (8 min) pour les 170+ sources et les éventuels retries HTTP
+    timeout-minutes: 8
+
     steps:
+      # 1. Récupère les fichiers du dépôt (scripts/fetch_jobs.py, docs/seen_urls.json...)
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 2. Prépare l'environnement Python 3.12 (zéro dépendance externe requise)
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
+      # 3. Lance la collecte, génère docs/jobs.json et envoie les alertes si besoin
       - name: Run collector
         env:
+          # --- Réglages des alertes ---
+          # Score minimal (0-99) requis pour déclencher une notification
           MIN_ALERT_SCORE: "65"
-          ALERT_REQUIRE_REMOTE: "true"
+          # "false" pour ne PAS se limiter au Full Remote uniquement
+          ALERT_REQUIRE_REMOTE: "false"
+          # "true" pour inclure les postes Hybrides / À négocier en FR, CH, LU, BE et Europe
+          ALERT_ALLOW_HYBRID_EUROPE: "true"
+          # "false" pour écarter les blocages (résidence hors FR en remote, allemand/néerlandais requis, junior)
           ALERT_ALLOW_RESTRICTED: "false"
+          # Anti-flood : n'alerte que sur les offres publiées depuis ≤ 7 jours
+          ALERT_MAX_AGE_DAYS: "7"
+          # Nombre maximal d'offres envoyées dans une même notification
           MAX_ALERTS_PER_RUN: "10"
+
+          # --- Alertes (optionnelles — ignorées sans erreur tant que le Secret n'existe pas) ---
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+
+          # --- APIs Europe gratuites (optionnelles — activées automatiquement dès ajout des Secrets) ---
+          # Adzuna : FR, CH, BE, NL, DE, UK, AT, ES, IT, PL (developer.adzuna.com)
+          ADZUNA_APP_ID: ${{ secrets.ADZUNA_APP_ID }}
+          ADZUNA_APP_KEY: ${{ secrets.ADZUNA_APP_KEY }}
+          # France Travail API v2 : offres officielles France (francetravail.io)
+          FRANCE_TRAVAIL_CLIENT_ID: ${{ secrets.FRANCE_TRAVAIL_CLIENT_ID }}
+          FRANCE_TRAVAIL_CLIENT_SECRET: ${{ secrets.FRANCE_TRAVAIL_CLIENT_SECRET }}
         run: python scripts/fetch_jobs.py
 
-      - name: Commit updated jobs.json
+      # 4. Enregistre les fichiers mis à jour (déclenche ensuite automatiquement GitHub Pages)
+      - name: Commit and push updated jobs feed
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add docs/jobs.json docs/seen_urls.json
-          git diff --cached --quiet || (git commit -m "chore: update jobs feed" && git push)
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update jobs feed"
+            # Rebase de sécurité au cas où un commit manuel aurait eu lieu pendant le scan
+            git pull --rebase origin "${{ github.ref_name }}"
+            git push
+          else
+            echo "Aucun changement détecté dans docs/jobs.json ou docs/seen_urls.json."
+          fi
