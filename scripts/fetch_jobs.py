@@ -72,7 +72,7 @@ MAX_ALERTS_PER_RUN = env_int("MAX_ALERTS_PER_RUN", 10)
 MAX_SR_DETAILS_PER_COMPANY = 15
 MAX_WORKABLE_DETAILS_PER_COMPANY = 10
 
-USER_AGENT = "DataJobRadar/1.7 (+https://github.com/datajob-radar)"
+USER_AGENT = "DataJobRadar/1.8 (+https://github.com/datajob-radar)"
 TIMEOUT = 15
 HTTP_RETRIES = 2
 MAX_WORKERS = 14
@@ -238,21 +238,34 @@ STRONG_DATA_TITLE_RE = re.compile(
     re.I,
 )
 
-# Exclut les rôles hors cible tout en préservant "Marketing/HR Data Engineer"
-EXCLUDE_TITLE_RE = re.compile(
+# Exclusions absolues : rôles hors cible même si un mot-clé Data figure dans le titre
+HARD_EXCLUDE_TITLE_RE = re.compile(
     r"\b(support\s+engineer(?:ing)?|customer\s+support|technical\s+support|"
     r"customer\s+success|account\s+executive|account\s+manager|"
     r"sales\s+(?:engineer|rep|representative|manager|director|development|ops|operations)|"
     r"pre[- ]?sales|business\s+development|sdr|bdr|"
-    r"marketing(?!\s+(?:data|analytics)\s+(?:engineer|platform))|"
-    r"recruiter|recruiting|talent\s+acquisition|people\s+partner|"
-    r"human\s+resources|\bhr\b(?!\s+(?:data|analytics)\s+(?:engineer|platform))|"
-    r"legal|counsel|attorney|paralegal|"
-    r"privacy|data\s+protection|data\s+entry|data\s+label(?:er|ing)|data\s+annotat\w*|"
-    r"data\s+cent(?:er|re)|office\s+manager|executive\s+assistant|"
-    r"finance\s+manager|accountant|accounting|payroll|procurement|fp&a|"
-    r"communications|copywriter|product\s+designer|ux\s+designer|ui\s+designer|"
-    r"graphic\s+designer|brand\s+manager|events?\s+manager|workplace|facilities)\b",
+    r"data\s+protection|data\s+entry|data\s+label(?:er|ing)|data\s+annotat\w*|"
+    r"data\s+cent(?:er|re))\b",
+    re.I,
+)
+
+# Exclusions métier appliquées uniquement si le titre n'est pas un rôle Data Engineer explicite
+# (préserve "Senior Data Engineer - Marketing", "Analytics Engineer - FP&A", "Data Engineer, HR"...)
+SOFT_EXCLUDE_TITLE_RE = re.compile(
+    r"\b(marketing|recruiter|recruiting|talent\s+acquisition|people\s+partner|"
+    r"human\s+resources|\bhr\b|legal|counsel|attorney|paralegal|privacy|"
+    r"office\s+manager|executive\s+assistant|finance\s+manager|accountant|"
+    r"accounting|payroll|procurement|fp&a|communications|copywriter|"
+    r"product\s+designer|ux\s+designer|ui\s+designer|graphic\s+designer|"
+    r"brand\s+manager|events?\s+manager|workplace|facilities)\b",
+    re.I,
+)
+
+# Indice de titre technique exigé lorsqu'un poste est repêché uniquement via sa description
+TECH_TITLE_HINT_RE = re.compile(
+    r"\b(engineer(?:ing)?|developer|architect|architecte|lead|staff|principal|"
+    r"platform|backend|back[- ]?end|software|cloud|devops|sre|infrastructure|"
+    r"consultant|ing[eé]nieur|d[eé]veloppeur|specialist|scientist|analyst)\b",
     re.I,
 )
 
@@ -271,6 +284,14 @@ SPARK_TECH_RE = re.compile(
     r"session|dataframe|submit|jobs?|pipelines?|clusters?|workloads?|engine|"
     r"optimization|scala|python)|spark\s*/\s*(?:scala|python|sql|hadoop|kafka)|"
     r"dataproc|synapse\s+spark)\b",
+    re.I,
+)
+
+STRONG_DE_STACK_RE = re.compile(
+    r"\b(pyspark|apache\s+spark|spark\s+(?:sql|streaming|structured|core|ml|mllib|"
+    r"session|dataframe|submit|jobs?|pipelines?|clusters?|workloads?|engine|"
+    r"optimization|scala|python)|delta\s+lake|delta\s+live\s+tables|unity\s+catalog|"
+    r"medallion\s+architecture)\b",
     re.I,
 )
 
@@ -509,16 +530,60 @@ def format_company(slug: str) -> str:
     return re.sub(r"[._-]+", " ", slug).strip().title()
 
 
+def format_salary_range(
+    v_min: object,
+    v_max: object,
+    currency: str = "",
+    *,
+    suffix: str = "",
+    prefix_currency: bool = False,
+) -> str:
+    """Formate proprement une fourchette salariale sans 'None' ni tiret orphelin."""
+    def _clean_num(v: object) -> str:
+        if v is None or isinstance(v, bool):
+            return ""
+        if isinstance(v, (int, float)):
+            iv = int(round(v))
+            return f"{iv:,}" if iv > 0 else ""
+        s = str(v).strip()
+        if not s or s.lower() == "none":
+            return ""
+        try:
+            fv = float(s.replace(",", "").replace(" ", ""))
+            iv = int(round(fv))
+            return f"{iv:,}" if iv > 0 else ""
+        except ValueError:
+            return s
+
+    s_min = _clean_num(v_min)
+    s_max = _clean_num(v_max)
+    if not s_min and not s_max:
+        return ""
+    if s_min and s_max and s_min != s_max:
+        rng = f"{s_min}-{s_max}"
+    else:
+        rng = s_min or s_max
+
+    cur = (currency or "").strip()
+    suf = (suffix or "").strip()
+    if prefix_currency and cur:
+        sep = "" if cur in ("$", "€", "£") else " "
+        return f"{cur}{sep}{rng}{suf}".strip()
+    return f"{rng}{f' {cur}' if cur else ''}{suf}".strip()
+
+
 def is_valid_url(url: object) -> bool:
-    """Vérifie qu'une URL est bien en http(s) et non présente sur liste noire."""
+    """Vérifie qu'une URL est bien en http(s) et que son domaine n'est pas sur liste noire."""
     if not url or not isinstance(url, str):
         return False
     cleaned = url.strip()
-    low = cleaned.lower()
-    if any(bad in low for bad in BLACKLIST_DOMAINS):
-        return False
     parsed = urllib.parse.urlparse(cleaned)
-    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    netloc_low = parsed.netloc.lower()
+    if any(bad in netloc_low for bad in BLACKLIST_DOMAINS):
+        return False
+    return True
 
 
 def normalize_url(url: str) -> str:
@@ -584,7 +649,11 @@ def decode_mongo_objectid_date(obj_id: object) -> str | None:
 def has_databricks_tech(title: str, desc: str, company: str) -> bool:
     """Détecte l'usage technique de Databricks sans être trompé par la société Databricks."""
     if re.search(r"\bdatabricks\b", title, re.I):
-        return not EXCLUDE_TITLE_RE.search(title)
+        if HARD_EXCLUDE_TITLE_RE.search(title):
+            return False
+        if not STRONG_DATA_TITLE_RE.search(title) and SOFT_EXCLUDE_TITLE_RE.search(title):
+            return False
+        return True
     if company.strip().lower() == "databricks":
         return bool(
             re.search(
@@ -594,6 +663,32 @@ def has_databricks_tech(title: str, desc: str, company: str) -> bool:
             )
         )
     return bool(DATABRICKS_TECH_RE.search(desc))
+
+
+def has_genuine_data_stack(title: str, desc: str, company: str) -> bool:
+    """
+    Repêche les postes techniques sans 'Data' dans le titre uniquement s'ils ont un titre
+    d'ingénierie/tech ET une stack Data crédible hors présentation interne de l'éditeur
+    (évite les faux positifs 'About us' chez Airbyte, Fivetran, dbt Labs, Prefect, etc.).
+    """
+    if not TECH_TITLE_HINT_RE.search(title):
+        return False
+
+    company_tokens = {
+        tok for tok in re.findall(r"[a-z0-9]+", company.lower()) if len(tok) >= 3
+    }
+    signals: set[str] = set()
+    for m in DATA_STACK_DESC_RE.finditer(desc):
+        token = re.sub(r"\s+", " ", m.group(0).lower()).strip()
+        if token in company_tokens:
+            continue
+        signals.add(token)
+    if has_databricks_tech(title, desc, company):
+        signals.add("databricks")
+
+    if STRONG_DE_STACK_RE.search(desc):
+        return True
+    return len(signals) >= 2
 
 
 def detect_work_mode(explicit: str, location: str, title: str, desc: str) -> str:
@@ -755,7 +850,8 @@ def make_job(
     if not clean_title:
         return None
 
-    if EXCLUDE_TITLE_RE.search(clean_title):
+    # 1. Exclusions absolues (Support, Sales, Data Center, Data Protection, Data Entry...)
+    if HARD_EXCLUDE_TITLE_RE.search(clean_title):
         return None
 
     clean_company = str(company or "Entreprise").strip()
@@ -763,11 +859,11 @@ def make_job(
 
     is_strong_title = bool(STRONG_DATA_TITLE_RE.search(clean_title))
     if not is_strong_title:
+        # 2. Exclusions métier (Marketing, HR, Legal, FP&A...) uniquement hors titre Data Engineer
+        if SOFT_EXCLUDE_TITLE_RE.search(clean_title):
+            return None
         is_general_title = bool(GENERAL_DATA_TITLE_RE.search(clean_title))
-        has_real_stack = bool(DATA_STACK_DESC_RE.search(clean_desc)) or has_databricks_tech(
-            clean_title, clean_desc, clean_company
-        )
-        if not (is_general_title or has_real_stack):
+        if not (is_general_title or has_genuine_data_stack(clean_title, clean_desc, clean_company)):
             return None
 
     clean_loc = str(location or "").strip()
@@ -837,10 +933,10 @@ def fetch_lever(slug: str) -> tuple[str, list[dict]]:
                         r.get("text"),
                         format_company(slug),
                         r.get("hostedUrl"),
-                        location=(r.get("categories") or {}).get("location") or r.get("workplaceType", ""),
+                        location=(r.get("categories") or {}).get("location") or (r.get("workplaceType") or ""),
                         date=r.get("createdAt"),
-                        description=f"{r.get('descriptionPlain', '')} {r.get('additionalPlain', '')}",
-                        explicit_wm=r.get("workplaceType", ""),
+                        description=f"{r.get('descriptionPlain') or ''} {r.get('additionalPlain') or ''}",
+                        explicit_wm=r.get("workplaceType") or "",
                     )
                     for r in data if isinstance(r, dict)
                 ) if j
@@ -915,10 +1011,17 @@ def fetch_smartrecruiters(slug: str) -> tuple[str, list[dict]]:
         is_remote = bool(loc_obj.get("remote"))
         is_hybrid = bool(loc_obj.get("hybrid"))
         title = str(r.get("name") or "")
-        desc = f"{title} {(r.get('department') or {}).get('label', '')} {(r.get('function') or {}).get('label', '')} {loc}"
+        desc = (
+            f"{title} {(r.get('department') or {}).get('label') or ''} "
+            f"{(r.get('function') or {}).get('label') or ''} {loc}"
+        )
         salary = ""
 
-        if STRONG_DATA_TITLE_RE.search(title) and details_fetched < MAX_SR_DETAILS_PER_COMPANY:
+        if (
+            STRONG_DATA_TITLE_RE.search(title)
+            and not HARD_EXCLUDE_TITLE_RE.search(title)
+            and details_fetched < MAX_SR_DETAILS_PER_COMPANY
+        ):
             details_fetched += 1
             try:
                 det = http_get_json(
@@ -926,14 +1029,14 @@ def fetch_smartrecruiters(slug: str) -> tuple[str, list[dict]]:
                 )
                 sec = (det.get("jobAd") or {}).get("sections") or {}
                 full_txt = "\n\n".join(
-                    (sec.get(k) or {}).get("text", "")
+                    str((sec.get(k) or {}).get("text") or "")
                     for k in ("companyDescription", "jobDescription", "qualifications", "additionalInformation")
+                    if (sec.get(k) or {}).get("text")
                 )
                 if full_txt.strip():
                     desc = full_txt
                 comp = det.get("compensation") or {}
-                if comp.get("min") or comp.get("max"):
-                    salary = f"{comp.get('min', '')}-{comp.get('max', '')} {comp.get('currency', 'EUR')}".strip()
+                salary = format_salary_range(comp.get("min"), comp.get("max"), str(comp.get("currency") or "EUR"))
             except Exception:
                 pass
 
@@ -964,9 +1067,11 @@ def fetch_recruitee(slug: str) -> tuple[str, list[dict]]:
             if not isinstance(r, dict):
                 continue
             explicit_wm = "remote" if r.get("remote") else ("hybrid" if r.get("hybrid") else ("onsite" if r.get("on_site") else ""))
-            sal = ""
-            if r.get("min_salary") or r.get("max_salary"):
-                sal = f"{r.get('min_salary', '')}-{r.get('max_salary', '')} {r.get('salary_currency', 'EUR')}".strip()
+            sal = format_salary_range(
+                r.get("min_salary"),
+                r.get("max_salary"),
+                str(r.get("salary_currency") or "EUR"),
+            )
             job = make_job(
                 "Recruitee",
                 r.get("title"),
@@ -974,7 +1079,7 @@ def fetch_recruitee(slug: str) -> tuple[str, list[dict]]:
                 r.get("careers_url"),
                 location=r.get("location") or ("Remote" if r.get("remote") else ""),
                 date=r.get("published_at") or r.get("created_at"),
-                description=f"{r.get('description', '')}\n{r.get('requirements', '')}",
+                description=f"{r.get('description') or ''}\n{r.get('requirements') or ''}",
                 salary=sal,
                 explicit_wm=explicit_wm,
             )
@@ -1001,14 +1106,14 @@ def fetch_workable(slug: str) -> tuple[str, list[dict]]:
             loc = ", ".join(x for x in (r.get("city"), r.get("country")) if x)
             if r.get("telecommuting"):
                 loc = f"Remote ({loc})" if loc else "Remote"
-            desc = f"{title} {r.get('department', '')} {r.get('employment_type', '')}"
+            desc = f"{title} {r.get('department') or ''} {r.get('employment_type') or ''}"
             explicit_wm = "remote" if r.get("telecommuting") else ""
 
             shortcode = str(r.get("shortcode") or "").strip()
             if (
                 shortcode
                 and STRONG_DATA_TITLE_RE.search(title)
-                and not EXCLUDE_TITLE_RE.search(title)
+                and not HARD_EXCLUDE_TITLE_RE.search(title)
                 and details_fetched < MAX_WORKABLE_DETAILS_PER_COMPANY
             ):
                 details_fetched += 1
@@ -1093,7 +1198,7 @@ def fetch_arbeitnow() -> tuple[str, list[dict]]:
                     r.get("url"),
                     location=r.get("location") or ("Remote Europe" if r.get("remote") else "Europe"),
                     date=r.get("created_at"),
-                    description=f"{r.get('description', '')} {' '.join(str(t) for t in (r.get('tags') or []))}",
+                    description=f"{r.get('description') or ''} {' '.join(str(t) for t in (r.get('tags') or []))}",
                     explicit_wm="remote" if r.get("remote") else "",
                 )
                 if job:
@@ -1121,10 +1226,10 @@ def fetch_himalayas() -> tuple[str, list[dict]]:
             for r in (raw_jobs or []):
                 if not isinstance(r, dict):
                     continue
-                sal = (
-                    f"{r.get('minSalary', '')}-{r.get('maxSalary', '')} {r.get('currency', '')}".strip()
-                    if (r.get("minSalary") or r.get("maxSalary"))
-                    else ""
+                sal = format_salary_range(
+                    r.get("minSalary"),
+                    r.get("maxSalary"),
+                    str(r.get("currency") or "USD"),
                 )
                 locs = [str(x) for x in (r.get("locationRestrictions") or []) if x]
                 cats = [str(x) for x in (r.get("categories") or []) if x]
@@ -1135,7 +1240,7 @@ def fetch_himalayas() -> tuple[str, list[dict]]:
                     r.get("applicationLink") or r.get("guid"),
                     location=f"Remote ({', '.join(locs)})" if locs else "Remote Worldwide",
                     date=r.get("pubDate"),
-                    description=f"{r.get('excerpt', '')} {r.get('description', '')} {' '.join(cats)}",
+                    description=f"{r.get('excerpt') or ''} {r.get('description') or ''} {' '.join(cats)}",
                     salary=sal,
                     explicit_wm="remote",
                 )
@@ -1159,10 +1264,11 @@ def fetch_remoteok() -> tuple[str, list[dict]]:
             raw_url = str(r.get("url") or r.get("apply_url") or "").strip()
             if raw_url.startswith("/"):
                 raw_url = f"https://remoteok.com{raw_url}"
-            sal = (
-                f"${r.get('salary_min', '')}-{r.get('salary_max', '')}"
-                if (r.get("salary_min") or r.get("salary_max"))
-                else ""
+            sal = format_salary_range(
+                r.get("salary_min"),
+                r.get("salary_max"),
+                "$",
+                prefix_currency=True,
             )
             tags = [str(t) for t in (r.get("tags") or []) if t]
             job = make_job(
@@ -1172,7 +1278,7 @@ def fetch_remoteok() -> tuple[str, list[dict]]:
                 raw_url,
                 location=r.get("location") or "Remote Worldwide",
                 date=r.get("date"),
-                description=f"{r.get('description', '')} {' '.join(tags)}",
+                description=f"{r.get('description') or ''} {' '.join(tags)}",
                 salary=sal,
                 explicit_wm="remote",
             )
@@ -1197,7 +1303,7 @@ def fetch_workingnomads() -> tuple[str, list[dict]]:
                     r.get("url"),
                     location=r.get("location") or "Remote",
                     date=r.get("pub_date"),
-                    description=f"{r.get('description', '')} {r.get('tags', '')}",
+                    description=f"{r.get('description') or ''} {r.get('tags') or ''}",
                     explicit_wm="remote",
                 )
                 for r in items if isinstance(r, dict)
@@ -1223,10 +1329,11 @@ def fetch_techjobs_light(api_url: str, base_url: str, source_label: str, country
             if not job_url_slug:
                 continue
             full_url = job_url_slug if job_url_slug.startswith("http") else f"{base_url}/jobs/{job_url_slug.lstrip('/')}"
-            sal = (
-                f"{cur} {r.get('annualSalaryFrom', '')}-{r.get('annualSalaryTo', '')}".strip()
-                if (r.get("annualSalaryFrom") or r.get("annualSalaryTo"))
-                else ""
+            sal = format_salary_range(
+                r.get("annualSalaryFrom"),
+                r.get("annualSalaryTo"),
+                cur,
+                prefix_currency=True,
             )
             techs = [str(t) for t in (r.get("technologies") or []) if t]
             real_created = decode_mongo_objectid_date(r.get("_id")) or r.get("activeFrom")
@@ -1238,7 +1345,7 @@ def fetch_techjobs_light(api_url: str, base_url: str, source_label: str, country
                 location=f"{r.get('city') or country}, {country}",
                 date=real_created,
                 updated_at=r.get("activeFrom"),
-                description=f"{r.get('name', '')} {' '.join(techs)}",
+                description=f"{r.get('name') or ''} {' '.join(techs)}",
                 salary=sal,
                 explicit_wm=wm_map.get(str(r.get("workplace") or "").lower(), ""),
             )
@@ -1332,11 +1439,14 @@ def fetch_nofluffjobs() -> tuple[str, list[dict]]:
                     continue
                 job_url = slug if slug.startswith("http") else f"https://nofluffjobs.com/job/{slug.lstrip('/')}"
                 sal_obj = r.get("salary") if isinstance(r.get("salary"), dict) else {}
-                sal = ""
-                if sal_obj.get("from") or sal_obj.get("to"):
-                    s_cur = str(sal_obj.get("currency") or "EUR").upper()
-                    s_type = str(sal_obj.get("type") or "").strip()
-                    sal = f"{sal_obj.get('from', '')}-{sal_obj.get('to', '')} {s_cur}{f' ({s_type})' if s_type else ''}".strip()
+                s_cur = str(sal_obj.get("currency") or "EUR").upper()
+                s_type = str(sal_obj.get("type") or "").strip()
+                sal = format_salary_range(
+                    sal_obj.get("from"),
+                    sal_obj.get("to"),
+                    s_cur,
+                    suffix=f" ({s_type})" if s_type else "",
+                )
 
                 loc_obj = r.get("location") if isinstance(r.get("location"), dict) else {}
                 places = [
@@ -1365,7 +1475,7 @@ def fetch_nofluffjobs() -> tuple[str, list[dict]]:
                     location=loc_str,
                     date=r.get("posted") or r.get("renewed"),
                     updated_at=r.get("renewed"),
-                    description=f"{r.get('title', '')} {' '.join(tiles)}",
+                    description=f"{r.get('title') or ''} {' '.join(tiles)}",
                     salary=sal,
                     explicit_wm="remote" if is_full_remote else ("hybrid" if is_hybrid else ""),
                 )
@@ -1427,13 +1537,11 @@ def fetch_justjoin() -> tuple[str, list[dict]]:
                     if not isinstance(emp, dict):
                         continue
                     s_obj = emp.get("salary") if isinstance(emp.get("salary"), dict) else emp
-                    s_from = s_obj.get("from")
-                    s_to = s_obj.get("to")
-                    if s_from or s_to:
-                        cur = str(s_obj.get("currency") or "EUR").upper()
-                        unit = str(s_obj.get("unit") or "month").lower()
-                        suffix = {"hour": "/hour", "day": "/day", "year": "", "month": "/month"}.get(unit, f"/{unit}")
-                        sal = f"{s_from or ''}-{s_to or ''} {cur}{suffix}".strip("-")
+                    cur = str(s_obj.get("currency") or "EUR").upper()
+                    unit = str(s_obj.get("unit") or "month").lower()
+                    suffix = {"hour": "/hour", "day": "/day", "year": "", "month": "/month"}.get(unit, f"/{unit}")
+                    sal = format_salary_range(s_obj.get("from"), s_obj.get("to"), cur, suffix=suffix)
+                    if sal:
                         break
 
                 wp = str(r.get("workplaceType") or r.get("workplace_type") or "").lower()
@@ -1498,7 +1606,12 @@ def fetch_hackernews_hiring() -> tuple[str, list[dict]]:
             title = parts[1][:120] if len(parts) > 1 else first_line[:120]
             loc = " | ".join(parts[2:4])[:120] if len(parts) > 2 else ""
 
-            if not (EU_LOCATION_RE.search(clean) or re.search(r"\bremote\b", first_line, re.I)):
+            # Évite que le mot "global" dans le corps d'un post US passe le filtre Europe
+            if not (
+                EU_LOCATION_RE.search(first_line)
+                or EU_TITLE_SAFE_RE.search(clean)
+                or re.search(r"\bremote\b", first_line, re.I)
+            ):
                 continue
             job = make_job(
                 "HN Who is Hiring",
@@ -1536,12 +1649,24 @@ def fetch_adzuna_europe() -> tuple[str, list[dict]]:
     """
     Connecteur optionnel Adzuna Europe (FR, CH, BE, NL, DE, UK, AT, ES, IT, PL).
     Activation : secrets ADZUNA_APP_ID et ADZUNA_APP_KEY (developer.adzuna.com).
+    Économie du quota gratuit (2 500 req/mois) : tourne 1 créneau cron sur 2 (toutes les 6h,
+    soit ~1 240 req/mois) et conserve les offres récentes du cache entre deux passages.
     """
     label = "api:adzuna"
     app_id = os.getenv("ADZUNA_APP_ID", "").strip()
     app_key = os.getenv("ADZUNA_APP_KEY", "").strip()
     if not app_id or not app_key:
         return label, []
+
+    now_utc = datetime.now(timezone.utc)
+    is_manual = os.getenv("GITHUB_EVENT_NAME", "").strip().lower() == "workflow_dispatch"
+    if not is_manual and (now_utc.hour % 6) >= 3:
+        cached = load_cached_jobs_by_prefix("Adzuna", days=7)
+        print(
+            f"[INFO] {label}: pause quota (1 run/2, créneau {now_utc.hour:02d}h UTC) — "
+            f"{len(cached)} offre(s) récente(s) conservée(s) depuis le cache."
+        )
+        return label, cached
 
     out: list[dict] = []
     for code, country_name, currency in ADZUNA_MARKETS:
@@ -1730,26 +1855,21 @@ def _load_jsearch_state(month_key: str) -> dict:
             state["lastRunAt"] = loaded.get("lastRunAt")
             if loaded.get("monthKey") == month_key:
                 state["callsThisMonth"] = int(loaded.get("callsThisMonth") or 0)
-    except Exception as e:
-        print(f"[WARN] Impossible de lire {JSEARCH_STATE_FILE} : {e}")
-    return state
-
-
-def load_cached_jsearch_jobs() -> list[dict]:
+def load_cached_jobs_by_prefix(prefix: str, days: int) -> list[dict]:
     """
-    Conserve uniquement les offres JSearch datées et récentes (<= JSEARCH_CACHE_DAYS)
-    déjà présentes dans docs/jobs.json entre deux rotations de requêtes.
+    Conserve uniquement les offres datées et récentes (<= days) d'un connecteur donné
+    déjà présentes dans docs/jobs.json entre deux rotations / fenêtres de quota.
     """
     if not JOBS_FILE.exists():
         return []
-    cutoff = datetime.now(timezone.utc) - timedelta(days=JSEARCH_CACHE_DAYS)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     kept: list[dict] = []
     try:
         payload = json.loads(JOBS_FILE.read_text(encoding="utf-8"))
         for j in (payload.get("jobs") or []) if isinstance(payload, dict) else []:
             if not isinstance(j, dict):
                 continue
-            if not str(j.get("sourceLabel") or "").startswith("JSearch"):
+            if not str(j.get("sourceLabel") or "").startswith(prefix):
                 continue
             dt_str = j.get("date")
             if not dt_str:
@@ -1764,8 +1884,13 @@ def load_cached_jsearch_jobs() -> list[dict]:
                 continue
             kept.append(j)
     except Exception as e:
-        print(f"[WARN] Impossible de lire le cache JSearch dans {JOBS_FILE} : {e}")
+        print(f"[WARN] Impossible de lire le cache {prefix} dans {JOBS_FILE} : {e}")
     return kept
+
+
+def load_cached_jsearch_jobs() -> list[dict]:
+    """Conserve les offres JSearch récentes (<= JSEARCH_CACHE_DAYS) entre deux rotations."""
+    return load_cached_jobs_by_prefix("JSearch", days=JSEARCH_CACHE_DAYS)
 
 
 def fetch_jsearch() -> tuple[str, list[dict]]:
@@ -1988,11 +2113,11 @@ def fetch_jobicy() -> tuple[str, list[dict]]:
                     r.get("url"),
                     location=r.get("jobGeo") or "Remote",
                     date=r.get("pubDate"),
-                    description=r.get("jobExcerpt", ""),
-                    salary=(
-                        f"{r.get('annualSalaryMin', '')}-{r.get('annualSalaryMax', '')} {r.get('salaryCurrency', '')}".strip()
-                        if (r.get("annualSalaryMin") or r.get("annualSalaryMax"))
-                        else ""
+                    description=r.get("jobExcerpt") or "",
+                    salary=format_salary_range(
+                        r.get("annualSalaryMin"),
+                        r.get("annualSalaryMax"),
+                        str(r.get("salaryCurrency") or ""),
                     ),
                     explicit_wm="remote",
                 )
@@ -2023,10 +2148,10 @@ def fetch_opentrain() -> tuple[str, list[dict]]:
                 continue
             countries = [str(c) for c in (r.get("countries") or []) if c]
             loc = f"Remote ({', '.join(countries)})" if countries else "Remote Worldwide"
-            sal = r.get("paySummary") or (
-                f"{r.get('payMin', '')}-{r.get('payMax', '')} {r.get('payCurrency', 'USD')}".strip()
-                if (r.get("payMin") or r.get("payMax"))
-                else ""
+            sal = str(r.get("paySummary") or "").strip() or format_salary_range(
+                r.get("payMin"),
+                r.get("payMax"),
+                str(r.get("payCurrency") or "USD"),
             )
             skills = [str(s) for s in (r.get("skills") or []) if s]
             job = make_job(
@@ -2036,7 +2161,7 @@ def fetch_opentrain() -> tuple[str, list[dict]]:
                 r.get("applyUrl") or r.get("url"),
                 location=loc,
                 date=r.get("datePosted") or r.get("updatedAt"),
-                description=f"{r.get('summary', '')} {r.get('descriptionText', '')} {' '.join(skills)}",
+                description=f"{r.get('summary') or ''} {r.get('descriptionText') or ''} {' '.join(skills)}",
                 salary=sal,
                 explicit_wm="remote",
             )
@@ -2217,20 +2342,24 @@ def send_telegram(token: str, chat_id: str, text: str) -> None:
     payload = urllib.parse.urlencode(
         {"chat_id": chat_id, "text": text, "disable_web_page_preview": "true"}
     ).encode("utf-8")
-    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=payload)
-    with urllib.request.urlopen(req, timeout=10):
-        pass
+    http_request_text(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        method="POST",
+        data=payload,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        retries=1,
+    )
 
 
 def send_discord(webhook_url: str, text: str) -> None:
     data = json.dumps({"content": text}).encode("utf-8")
-    req = urllib.request.Request(
+    http_request_text(
         webhook_url,
+        method="POST",
         data=data,
-        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+        headers={"Content-Type": "application/json"},
+        retries=1,
     )
-    with urllib.request.urlopen(req, timeout=10):
-        pass
 
 
 def notify_new_matches(jobs: list[dict], prev_seen_list: list[str], first_run: bool) -> list[str]:
@@ -2364,7 +2493,8 @@ def dedupe_jobs(raw_jobs: list[dict]) -> list[dict]:
             by_pair[pk] = j
             continue
 
-        best = max([j, *conflicts.values()], key=_job_richness)
+        # En cas d'égalité de richesse, conserve la première occurrence (offre fraîche prioritaire sur le cache)
+        best = max([*conflicts.values(), j], key=_job_richness)
         if best is j:
             for old in conflicts.values():
                 old_nu, old_pk = _job_keys(old)
