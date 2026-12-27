@@ -19,9 +19,11 @@ jobs:
     timeout-minutes: 10
 
     steps:
-      # 1. Récupère le dépôt
+      # 1. Récupère le dépôt (historique suffisant pour un rebase propre)
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 5
 
       # 2. Configure Python 3.12
       - name: Setup Python
