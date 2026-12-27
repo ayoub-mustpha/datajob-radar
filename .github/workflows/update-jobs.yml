@@ -54,10 +54,6 @@ jobs:
           ADZUNA_APP_ID: ${{ secrets.ADZUNA_APP_ID }}
           ADZUNA_APP_KEY: ${{ secrets.ADZUNA_APP_KEY }}
 
-          # France Travail API v2 : offres officielles France (francetravail.io)
-          FRANCE_TRAVAIL_CLIENT_ID: ${{ secrets.FRANCE_TRAVAIL_CLIENT_ID }}
-          FRANCE_TRAVAIL_CLIENT_SECRET: ${{ secrets.FRANCE_TRAVAIL_CLIENT_SECRET }}
-
           # JSearch / Google for Jobs via RapidAPI (Google, LinkedIn, Indeed, Glassdoor...)
           # Plan gratuit BASIC : 200 req/mois -> rotation de 2 req toutes les >= 8h (plafond 180/mois)
           # (GITHUB_EVENT_NAME est déjà injecté nativement par GitHub Actions)
