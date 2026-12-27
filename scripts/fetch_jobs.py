@@ -8,7 +8,7 @@ Ce script :
    RemoteOK, WorkingNomads, Jobicy, OpenTrain AI, 4dayweek.io, RemoteJobs.org,
    NoFluffJobs EU, JustJoin.it candidate-api, We Work Remotely RSS, BerlinStartupJobs RSS,
    SwissDevJobs, GermanTechJobs, DevITjobs FR/NL/UK, Hacker News « Who is hiring? »,
-   + connecteurs optionnels Adzuna Europe, France Travail v2 et JSearch / RapidAPI).
+   + connecteurs optionnels Adzuna Europe et JSearch / RapidAPI).
 2. Nettoie le HTML (y compris double-encodage Greenhouse) et filtre strictement
    les offres Data Engineering / Analytics / Platform dans docs/jobs.json.
 3. Conserve la fiche la plus riche lors de la déduplication, protège docs/jobs.json
@@ -1729,107 +1729,6 @@ def fetch_adzuna_europe() -> tuple[str, list[dict]]:
     return label, out
 
 
-def fetch_france_travail() -> tuple[str, list[dict]]:
-    """
-    Connecteur optionnel API Offres d'emploi v2 de France Travail (100 % France).
-    Activation : secrets FRANCE_TRAVAIL_CLIENT_ID et FRANCE_TRAVAIL_CLIENT_SECRET (francetravail.io).
-    """
-    label = "api:france-travail"
-    client_id = os.getenv("FRANCE_TRAVAIL_CLIENT_ID", "").strip()
-    client_secret = os.getenv("FRANCE_TRAVAIL_CLIENT_SECRET", "").strip()
-    if not client_id or not client_secret:
-        return label, []
-
-    try:
-        token_body = urllib.parse.urlencode({
-            "grant_type": "client_credentials",
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "scope": "api_offresdemploiv2 o2dsoffre",
-        }).encode("utf-8")
-        token_raw = http_request_text(
-            "https://entreprise.francetravail.fr/connexion/oauth2/access_token?realm=/partenaire",
-            method="POST",
-            data=token_body,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            retries=1,
-        )
-        token = json.loads(token_raw).get("access_token")
-        if not token:
-            print(f"[WARN] {label}: access_token absent dans la réponse OAuth2.")
-            return label, []
-    except urllib.error.HTTPError as e:
-        print(
-            f"[WARN] {label} OAuth2 HTTP {e.code} : vérifiez FRANCE_TRAVAIL_CLIENT_ID / "
-            "FRANCE_TRAVAIL_CLIENT_SECRET et l'abonnement à API Offres d'emploi v2."
-        )
-        return label, []
-    except Exception as e:
-        print(f"[WARN] {label} OAuth2 : {e}")
-        return label, []
-
-    out: list[dict] = []
-    seen_ids: set[str] = set()
-    auth_headers = {"Authorization": f"Bearer {token}"}
-
-    for mots_cles in ("data engineer", "databricks"):
-        params = urllib.parse.urlencode({
-            "motsCles": mots_cles,
-            "range": "0-99",
-            "sort": "1",
-        })
-        url = f"https://api.francetravail.io/partenaire/offresdemploi/v2/offres/search?{params}"
-        try:
-            raw_txt = http_request_text(url, method="GET", headers=auth_headers, retries=1)
-            if not raw_txt.strip():
-                continue
-            data = json.loads(raw_txt)
-            results = data.get("resultats") if isinstance(data, dict) else []
-            for r in (results or []):
-                if not isinstance(r, dict):
-                    continue
-                oid = str(r.get("id") or "").strip()
-                if oid and oid in seen_ids:
-                    continue
-                if oid:
-                    seen_ids.add(oid)
-
-                loc_raw = str((r.get("lieuTravail") or {}).get("libelle") or "").strip()
-                if loc_raw and "france" not in loc_raw.lower():
-                    loc = f"{loc_raw}, France"
-                else:
-                    loc = loc_raw or "France"
-
-                orig = r.get("origineOffre") or {}
-                offer_url = str(orig.get("urlOrigine") or "").strip()
-                if not is_valid_url(offer_url) and oid:
-                    offer_url = f"https://candidat.francetravail.fr/offres/recherche/detail/{urllib.parse.quote(oid)}"
-
-                sal = str((r.get("salaire") or {}).get("libelle") or "").strip()
-                job = make_job(
-                    "France Travail (FR)",
-                    r.get("intitule"),
-                    (r.get("entreprise") or {}).get("nom") or "Entreprise",
-                    offer_url,
-                    location=loc,
-                    date=r.get("dateCreation"),
-                    updated_at=r.get("dateActualisation"),
-                    description=r.get("description") or "",
-                    salary=sal,
-                )
-                if job:
-                    out.append(job)
-            time.sleep(0.25)
-        except urllib.error.HTTPError as e:
-            print(f"[WARN] {label} HTTP {e.code} ({mots_cles})")
-            if e.code in (401, 403):
-                break
-        except Exception as e:
-            print(f"[WARN] {label} ({mots_cles}): {e}")
-
-    return label, out
-
-
 # Requêtes ciblées pour JSearch (rotation économe : 2 requêtes par passage planifié)
 JSEARCH_QUERIES: tuple[tuple[str, str, str, bool], ...] = (
     ("data engineer databricks remote", "fr", "France", True),
@@ -1855,6 +1754,11 @@ def _load_jsearch_state(month_key: str) -> dict:
             state["lastRunAt"] = loaded.get("lastRunAt")
             if loaded.get("monthKey") == month_key:
                 state["callsThisMonth"] = int(loaded.get("callsThisMonth") or 0)
+    except Exception:
+        pass
+    return state
+
+
 def load_cached_jobs_by_prefix(prefix: str, days: int) -> list[dict]:
     """
     Conserve uniquement les offres datées et récentes (<= days) d'un connecteur donné
@@ -2543,7 +2447,6 @@ def main() -> None:
         fetch_berlinstartupjobs_rss,
         fetch_hackernews_hiring,
         fetch_adzuna_europe,
-        fetch_france_travail,
         fetch_jsearch,
         lambda: fetch_techjobs_light(
             "https://swissdevjobs.ch/api/jobsLight",
