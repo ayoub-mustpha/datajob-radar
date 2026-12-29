@@ -31,32 +31,33 @@ jobs:
         with:
           python-version: "3.12"
 
-      # 3. Lance la collecte + les alertes Telegram / Discord
+      # 3. Lance la collecte + les alertes Telegram / Discord + Top 5 quotidien
       - name: Run collector
         env:
           # Logs affichés en temps réel dans GitHub Actions
           PYTHONUNBUFFERED: "1"
 
-          # Ciblage alertes : Full Remote + Hybride Europe (FR / CH / LU / BE / EU)
-          MIN_ALERT_SCORE: "65"
+          # Ciblage alertes temps réel : Full Remote + Hybride Europe (FR / CH / LU / BE / EU)
+          MIN_ALERT_SCORE: "50"
           ALERT_REQUIRE_REMOTE: "false"
           ALERT_ALLOW_HYBRID_EUROPE: "true"
           ALERT_ALLOW_RESTRICTED: "false"
           ALERT_MAX_AGE_DAYS: "7"
           MAX_ALERTS_PER_RUN: "10"
 
+          # Récapitulatif quotidien (Top 5 dès 06h UTC + envoi immédiat sur Run workflow manuel)
+          DAILY_DIGEST_ENABLED: "true"
+          DAILY_DIGEST_HOUR_UTC: "6"
+          DAILY_DIGEST_ON_MANUAL: "true"
+          DAILY_DIGEST_LIMIT: "5"
+
           # Alertes (optionnelles — à créer dans Settings > Secrets > Actions)
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
 
-          # Adzuna Europe : FR, CH, BE, NL, DE, UK, AT, ES, IT, PL (developer.adzuna.com)
-          ADZUNA_APP_ID: ${{ secrets.ADZUNA_APP_ID }}
-          ADZUNA_APP_KEY: ${{ secrets.ADZUNA_APP_KEY }}
-
           # JSearch / Google for Jobs via RapidAPI (Google, LinkedIn, Indeed, Glassdoor...)
           # Plan gratuit BASIC : 200 req/mois -> rotation de 2 req toutes les >= 8h (plafond 180/mois)
-          # (GITHUB_EVENT_NAME est déjà injecté nativement par GitHub Actions)
           RAPIDAPI_KEY: ${{ secrets.RAPIDAPI_KEY }}
           JSEARCH_MONTHLY_BUDGET: "180"
           JSEARCH_MIN_INTERVAL_HOURS: "8"
@@ -72,6 +73,9 @@ jobs:
           git add docs/jobs.json docs/seen_urls.json
           if [ -f docs/jsearch_state.json ]; then
             git add docs/jsearch_state.json
+          fi
+          if [ -f docs/digest_state.json ]; then
+            git add docs/digest_state.json
           fi
           if ! git diff --cached --quiet; then
             git commit -m "chore: update jobs feed"
